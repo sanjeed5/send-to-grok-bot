@@ -1,6 +1,6 @@
 # Send to Grok Bot
 
-A tiny Manifest V3 extension for Chrome and Brave that sends the current tab's link, title, an optional note, and the page's main content to your own Grok Bot webhook routine with one click. No build step.
+A tiny Manifest V3 extension for Chrome and Brave that sends the current tab's link, title, an optional note, and the page's main content to your own Grok Bot webhook routine with one click. Runs 100% locally in your browser—no third-party server, no tracking, no build step.
 
 ## Set up with your Grok Bot
 
