@@ -4,6 +4,12 @@
   "use strict";
 
   const CONTENT_LIMIT = 20000;
+  const SELECTION_LIMIT = 10000;
+  const NOTE_LIMIT = 5000;
+  const TITLE_LIMIT = 1000;
+  const URL_LIMIT = 4000;
+  const META_LIMIT = 1000;
+  const WEBHOOK_HOST = "api2.cursor.sh";
   const STORAGE_KEYS = { url: "webhookUrl", secret: "webhookSecret", include: "includeContent" };
 
   const el = {
@@ -60,11 +66,29 @@
     return false;
   }
 
+  // Accepts only https://api2.cursor.sh/... with no embedded credentials. Returns the normalized URL or "".
+  function normalizeWebhookUrl(raw) {
+    let u;
+    try {
+      u = new URL((raw || "").trim());
+    } catch {
+      return "";
+    }
+    if (u.protocol !== "https:" || u.hostname !== WEBHOOK_HOST) return "";
+    if (u.username || u.password || u.port) return "";
+    return u.href;
+  }
+
+  function cap(text, limit) {
+    text = typeof text === "string" ? text : "";
+    return text.length > limit ? text.slice(0, limit) : text;
+  }
+
   // Runs inside the page (injected via chrome.scripting.executeScript). Must be self-contained.
   // Uses Defuddle (loaded just before by files: ["vendor/defuddle.js"]) and converts its cleaned
   // HTML to Markdown. Returns content "" if Defuddle is missing, throws, or finds nothing.
-  function extractWithDefuddle(limit) {
-    const out = { selection: getSelectionText(), content: "", truncated: false, meta: {} };
+  function extractWithDefuddle(limit, selectionLimit, metaLimit) {
+    const out = { selection: getSelectionText().slice(0, selectionLimit), content: "", truncated: false, meta: {} };
 
     function getSelectionText() {
       try {
@@ -161,7 +185,7 @@
       out.content = capped ? md.slice(0, limit) : md;
       out.truncated = capped;
       for (const k of ["author", "published", "site", "description"]) {
-        if (typeof res[k] === "string" && res[k].trim()) out.meta[k] = res[k].trim();
+        if (typeof res[k] === "string" && res[k].trim()) out.meta[k] = res[k].trim().slice(0, metaLimit);
       }
     } catch {
       out.content = "";
@@ -170,7 +194,7 @@
   }
 
   // Fallback: plain text of the readable page (article, else main, else body). Self-contained.
-  function extractPlainText(limit) {
+  function extractPlainText(limit, selectionLimit) {
     let selection = "";
     try {
       const sel = window.getSelection();
@@ -196,7 +220,7 @@
     const truncated = text.length > limit;
     if (truncated) text = text.slice(0, limit);
 
-    return { selection, content: text, truncated };
+    return { selection: selection.slice(0, selectionLimit), content: text, truncated };
   }
 
   async function getActiveTab() {
@@ -226,6 +250,7 @@
       const results = await chrome.scripting.executeScript({
         target: { tabId: currentTab.id },
         ...options,
+        world: "ISOLATED",
       });
       return results && results[0] && results[0].result ? results[0].result : null;
     } catch {
@@ -240,12 +265,15 @@
     if (isRestrictedUrl(currentTab.url)) return empty;
 
     await runInTab({ files: ["vendor/defuddle.js"] });
-    const d = await runInTab({ func: extractWithDefuddle, args: [CONTENT_LIMIT] });
+    const d = await runInTab({
+      func: extractWithDefuddle,
+      args: [CONTENT_LIMIT, SELECTION_LIMIT, META_LIMIT],
+    });
     if (d && d.content) {
       return { ...empty, ...d, readable: true, extractor: "defuddle" };
     }
 
-    const p = await runInTab({ func: extractPlainText, args: [CONTENT_LIMIT] });
+    const p = await runInTab({ func: extractPlainText, args: [CONTENT_LIMIT, SELECTION_LIMIT] });
     if (!p) return empty;
     return {
       ...empty,
@@ -291,9 +319,16 @@
     const webhookUrl = (el.webhookUrl.value || "").trim();
     const secret = (el.webhookSecret.value || "").trim();
 
-    if (!webhookUrl || !secret) {
-      showSetup(!webhookUrl, !secret);
-      setStatus(setupMessage(!webhookUrl, !secret), "err");
+    const validUrl = normalizeWebhookUrl(webhookUrl);
+
+    if (!validUrl || !secret) {
+      showSetup(!validUrl, !secret);
+      setStatus(
+        webhookUrl && !validUrl
+          ? "Webhook URL must be https://api2.cursor.sh/… with no username or password."
+          : setupMessage(!validUrl, !secret),
+        "err"
+      );
       return;
     }
 
@@ -305,7 +340,7 @@
 
     try {
       await Promise.all([
-        saveSetting(STORAGE_KEYS.url, webhookUrl),
+        saveSetting(STORAGE_KEYS.url, validUrl),
         saveSetting(STORAGE_KEYS.secret, secret),
         saveSetting(STORAGE_KEYS.include, el.includeContent.checked),
       ]);
@@ -318,10 +353,10 @@
       }
 
       const payload = {
-        url: currentTab ? currentTab.url || "" : "",
-        title: currentTab ? currentTab.title || "" : "",
-        note: el.note.value.trim(),
-        selection: page.selection,
+        url: cap(currentTab ? currentTab.url : "", URL_LIMIT),
+        title: cap(currentTab ? currentTab.title : "", TITLE_LIMIT),
+        note: cap(el.note.value.trim(), NOTE_LIMIT),
+        selection: cap(page.selection, SELECTION_LIMIT),
         content: page.content,
         truncated: page.truncated,
         sentAt: new Date().toISOString(),
@@ -333,8 +368,10 @@
 
       let response;
       try {
-        response = await fetch(webhookUrl, {
+        response = await fetch(validUrl, {
           method: "POST",
+          redirect: "error",
+          credentials: "omit",
           headers: {
             "Content-Type": "application/json",
             Authorization: "Bearer " + secret,
@@ -358,6 +395,7 @@
       } catch {
         detail = "";
       }
+      if (secret) detail = detail.split(secret).join("[redacted]");
       if (detail.length > 300) detail = detail.slice(0, 300) + "…";
       const statusLine =
         "HTTP " + response.status + (response.statusText ? " " + response.statusText : "");
@@ -393,8 +431,9 @@
       el.tabUrl.textContent = "";
     }
 
-    if (!settings.url || !settings.secret) {
-      showSetup(!settings.url, !settings.secret);
+    const storedUrlOk = !!normalizeWebhookUrl(settings.url);
+    if (!storedUrlOk || !settings.secret) {
+      showSetup(!storedUrlOk, !settings.secret);
     } else {
       el.note.focus();
     }
@@ -413,8 +452,13 @@
 
   el.webhookUrl.addEventListener("change", () => {
     const v = el.webhookUrl.value.trim();
-    el.webhookUrl.value = v;
-    saveSetting(STORAGE_KEYS.url, v);
+    const valid = normalizeWebhookUrl(v);
+    if (v && !valid) {
+      setStatus("Webhook URL must be https://api2.cursor.sh/… with no username or password.", "err");
+      return; // don't save an invalid URL
+    }
+    el.webhookUrl.value = valid || v;
+    saveSetting(STORAGE_KEYS.url, valid);
     updateSetupPrompt();
   });
 
