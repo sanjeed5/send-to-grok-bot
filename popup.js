@@ -1,4 +1,5 @@
-// Send to Grok Bot: popup logic. Zero dependencies.
+// Send to Grok Bot: popup logic. Page content is extracted with Defuddle (vendor/defuddle.js),
+// falling back to plain text.
 (() => {
   "use strict";
 
@@ -60,7 +61,116 @@
   }
 
   // Runs inside the page (injected via chrome.scripting.executeScript). Must be self-contained.
-  function extractPageContent(limit) {
+  // Uses Defuddle (loaded just before by files: ["vendor/defuddle.js"]) and converts its cleaned
+  // HTML to Markdown. Returns content "" if Defuddle is missing, throws, or finds nothing.
+  function extractWithDefuddle(limit) {
+    const out = { selection: getSelectionText(), content: "", truncated: false, meta: {} };
+
+    function getSelectionText() {
+      try {
+        const sel = window.getSelection();
+        return sel ? sel.toString().trim() : "";
+      } catch {
+        return "";
+      }
+    }
+
+    // Minimal HTML -> Markdown for Defuddle's cleaned HTML.
+    function htmlToMarkdown(html, baseUrl) {
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      const abs = (href) => {
+        try {
+          return new URL(href, baseUrl).href;
+        } catch {
+          return href;
+        }
+      };
+      const NESTED = "p,div,section,article,h1,h2,h3,h4,h5,h6,ul,ol,blockquote,pre,table";
+
+      function inline(node) {
+        let s = "";
+        for (const c of node.childNodes) {
+          if (c.nodeType === 3) {
+            s += c.nodeValue.replace(/\s+/g, " ");
+          } else if (c.nodeType === 1) {
+            const t = c.tagName;
+            const inner = () => inline(c).trim();
+            if (t === "BR") s += "\n";
+            else if (t === "STRONG" || t === "B") s += inner() ? "**" + inner() + "**" : "";
+            else if (t === "EM" || t === "I") s += inner() ? "*" + inner() + "*" : "";
+            else if (t === "CODE") s += "\u0060" + c.textContent + "\u0060";
+            else if (t === "A" && c.getAttribute("href") && inner()) s += "[" + inner() + "](" + abs(c.getAttribute("href")) + ")";
+            else if (t === "IMG" && c.getAttribute("src")) s += "![" + (c.getAttribute("alt") || "") + "](" + abs(c.getAttribute("src")) + ")";
+            else if (t !== "SCRIPT" && t !== "STYLE" && t !== "NOSCRIPT") s += inline(c);
+          }
+        }
+        return s;
+      }
+
+      function list(node, depth) {
+        const lines = [];
+        let n = 1;
+        for (const li of node.children) {
+          if (li.tagName !== "LI") continue;
+          const clone = li.cloneNode(true);
+          const subs = [...clone.querySelectorAll(":scope > ul, :scope > ol")];
+          subs.forEach((s) => s.remove());
+          const marker = node.tagName === "OL" ? n++ + ". " : "- ";
+          lines.push("  ".repeat(depth) + marker + inline(clone).trim().replace(/\s*\n\s*/g, " "));
+          subs.forEach((s) => lines.push(list(s, depth + 1)));
+        }
+        return lines.join("\n");
+      }
+
+      function blocks(node) {
+        const out = [];
+        for (const c of node.childNodes) {
+          if (c.nodeType === 3) {
+            const s = c.nodeValue.replace(/\s+/g, " ").trim();
+            if (s) out.push(s);
+            continue;
+          }
+          if (c.nodeType !== 1) continue;
+          const t = c.tagName;
+          if (/^H[1-6]$/.test(t)) out.push("#".repeat(+t[1]) + " " + inline(c).trim());
+          else if (t === "UL" || t === "OL") out.push(list(c, 0));
+          else if (t === "BLOCKQUOTE")
+            out.push(blocks(c).join("\n\n").split("\n").map((l) => ("> " + l).trimEnd()).join("\n"));
+          else if (t === "PRE") out.push("\u0060\u0060\u0060\n" + c.textContent.replace(/\n$/, "") + "\n\u0060\u0060\u0060");
+          else if (t === "HR") out.push("---");
+          else if (t === "SCRIPT" || t === "STYLE" || t === "NOSCRIPT") continue;
+          else if (c.querySelector(NESTED)) out.push(...blocks(c));
+          else {
+            const s = inline(c).trim();
+            if (s) out.push(s);
+          }
+        }
+        return out.filter(Boolean);
+      }
+
+      return blocks(doc.body).join("\n\n").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+    }
+
+    try {
+      const D = window.Defuddle && (window.Defuddle.default || window.Defuddle);
+      if (typeof D !== "function") return out;
+      const res = new D(document, { url: location.href }).parse();
+      if (!res || !res.content) return out;
+      const md = htmlToMarkdown(res.content, location.href);
+      const capped = md.length > limit;
+      out.content = capped ? md.slice(0, limit) : md;
+      out.truncated = capped;
+      for (const k of ["author", "published", "site", "description"]) {
+        if (typeof res[k] === "string" && res[k].trim()) out.meta[k] = res[k].trim();
+      }
+    } catch {
+      out.content = "";
+    }
+    return out;
+  }
+
+  // Fallback: plain text of the readable page (article, else main, else body). Self-contained.
+  function extractPlainText(limit) {
     let selection = "";
     try {
       const sel = window.getSelection();
@@ -111,28 +221,40 @@
     await chrome.storage.local.set({ [key]: value });
   }
 
-  async function grabPageContent() {
-    // Returns { selection, content, truncated, readable }
-    const empty = { selection: "", content: "", truncated: false, readable: false };
-    if (!currentTab || typeof currentTab.id !== "number") return empty;
-    if (isRestrictedUrl(currentTab.url)) return empty;
+  async function runInTab(options) {
     try {
       const results = await chrome.scripting.executeScript({
         target: { tabId: currentTab.id },
-        func: extractPageContent,
-        args: [CONTENT_LIMIT],
+        ...options,
       });
-      const r = results && results[0] ? results[0].result : null;
-      if (!r) return empty;
-      return {
-        selection: r.selection || "",
-        content: r.content || "",
-        truncated: !!r.truncated,
-        readable: true,
-      };
+      return results && results[0] && results[0].result ? results[0].result : null;
     } catch {
-      return empty;
+      return null;
     }
+  }
+
+  // Returns { selection, content, truncated, readable, extractor, meta }
+  async function grabPageContent() {
+    const empty = { selection: "", content: "", truncated: false, readable: false, extractor: "", meta: {} };
+    if (!currentTab || typeof currentTab.id !== "number") return empty;
+    if (isRestrictedUrl(currentTab.url)) return empty;
+
+    await runInTab({ files: ["vendor/defuddle.js"] });
+    const d = await runInTab({ func: extractWithDefuddle, args: [CONTENT_LIMIT] });
+    if (d && d.content) {
+      return { ...empty, ...d, readable: true, extractor: "defuddle" };
+    }
+
+    const p = await runInTab({ func: extractPlainText, args: [CONTENT_LIMIT] });
+    if (!p) return empty;
+    return {
+      ...empty,
+      selection: p.selection || (d && d.selection) || "",
+      content: p.content || "",
+      truncated: !!p.truncated,
+      readable: true,
+      extractor: p.content ? "plain" : "",
+    };
   }
 
   // Opens Settings and explains what is missing when the webhook URL or secret is not set.
@@ -188,29 +310,26 @@
         saveSetting(STORAGE_KEYS.include, el.includeContent.checked),
       ]);
 
-      let selection = "";
-      let content = "";
-      let truncated = false;
-
-      if (el.includeContent.checked) {
-        const page = await grabPageContent();
-        selection = page.selection;
-        content = page.content;
-        truncated = page.truncated;
-        if (!page.readable) {
-          setPageNote("This page can't be read by extensions, so only the link, title and note are sent.");
-        }
+      const page = el.includeContent.checked
+        ? await grabPageContent()
+        : { selection: "", content: "", truncated: false, readable: true, extractor: "", meta: {} };
+      if (el.includeContent.checked && !page.readable) {
+        setPageNote("This page can't be read by extensions, so only the link, title and note are sent.");
       }
 
       const payload = {
         url: currentTab ? currentTab.url || "" : "",
         title: currentTab ? currentTab.title || "" : "",
         note: el.note.value.trim(),
-        selection,
-        content,
-        truncated,
+        selection: page.selection,
+        content: page.content,
+        truncated: page.truncated,
         sentAt: new Date().toISOString(),
       };
+      if (page.extractor) {
+        payload.extractor = page.extractor;
+        Object.assign(payload, page.meta);
+      }
 
       let response;
       try {
